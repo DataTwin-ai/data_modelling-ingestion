@@ -3647,188 +3647,6 @@ def _parse_excel_sheet_flexible(raw_grid, sheet_name=""):
     return df_out
 
 
-# GSTR-1 theme: target column -> (parser column, data type). The parser emits target names, so the
-# mapping is fixed and never depends on the AI.
-GSTR1_THEME_NAME = "TAXSYS_GSTR1"
-GSTR1_THEME_FIELDS = {
-    "TableCode": ("tablecode", "VARCHAR"),
-    "TableCodeSub": ("tablecodesub", "VARCHAR"),
-    "section": ("section", "VARCHAR"),
-    "nature_of_supplies": ("nature_of_supplies", "VARCHAR"),
-    "no_of_records": ("no_of_records", "FLOAT"),
-    "DocumentType": ("documenttype", "VARCHAR"),
-    "TaxableValue": ("taxablevalue", "FLOAT"),
-    "IGSTValue": ("igstvalue", "FLOAT"),
-    "CGSTValue": ("cgstvalue", "FLOAT"),
-    "SGSTValue": ("sgstvalue", "FLOAT"),
-    "CessValue": ("cessvalue", "FLOAT"),
-    "ReturnPeriod": ("returnperiod", "VARCHAR"),
-    "ForPrdFrom": ("forprdfrom", "DATE"),
-    "ForPrdTo": ("forprdto", "DATE"),
-    "TaxpayerIdentificationNumber": ("taxpayeridentificationnumber", "VARCHAR"),
-    "SupplierLegalName": ("supplierlegalname", "VARCHAR"),
-    "SupplierTradeName": ("suppliertradename", "VARCHAR"),
-    "LinkRef": ("linkref", "VARCHAR"),        # ARN, as for GSTR-9
-    "LinkType": ("linktype", "VARCHAR"),
-    "arn_date": ("arn_date", "VARCHAR"),
-}
-_GSTR1_TITLE_RE = re.compile(r"form\s+gstr\s*-?\s*1", re.I)
-_GSTR1_CODE = r"\d{1,2}[A-Z]?(?:\(\d+\))?"
-_GSTR1_SECTION_RE = re.compile(rf"({_GSTR1_CODE}(?:\s*,\s*{_GSTR1_CODE})*)\s*[-–—]\s*\S")
-_GSTR1_VALUE_HEADERS = (
-    ("no_of_records", r"no\.?\s*of\s*records"),
-    ("documenttype", r"document\s*type"),
-    ("taxablevalue", r"(?:taxable\s+)?value\b"),
-    ("igstvalue", r"integrated\s*tax"),
-    ("cgstvalue", r"central\s*tax"),
-    ("sgstvalue", r"state\s*/?\s*ut\s*tax"),
-    ("cessvalue", r"cess\b"),
-)
-
-
-def is_gstr1_form(raw_grid):
-    """True for the GSTR-1 return form, recognised by its title (not the file name)."""
-    return any(_GSTR1_TITLE_RE.fullmatch(_clean_excel_str(v)) for row in raw_grid[:5] for v in row)
-
-
-def gst_period_dates(period, financial_year):
-    """First and last date of a GST tax period: ('January', '2023-24') -> ('2024-01-01', '2024-01-31').
-    A quarter such as 'Jan-Mar' spans its first to last month. (None, None) when it cannot be read."""
-    months = re.findall(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", str(period or "").lower())
-    fy = re.match(r"\s*(\d{4})", str(financial_year or ""))
-    if not months or not fy:
-        return None, None
-
-    def _month_start(name):
-        month = datetime.strptime(name, "%b").month
-        return pd.Timestamp(int(fy.group(1)) + (month < 4), month, 1)   # Jan-Mar belong to the FY's second year
-
-    end = _month_start(months[-1]) + pd.offsets.MonthEnd(1)
-    return _month_start(months[0]).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-
-
-def parse_gstr1_form(raw_grid):
-    """
-    Parse the GSTR-1 return form into one row per table line. The form stacks a header block and
-    tables 4A-15 on one sheet, repeating the column header row after each page break.
-    """
-    def _num(val):
-        s = re.sub(r"[₹,\s]", "", _clean_excel_str(val))
-        s = re.sub(r"^\((.+)\)$", r"-\1", s)
-        try:
-            return float(s)
-        except ValueError:
-            return None
-
-    labels = {
-        "financial_year": r"financial year", "returnperiod": r"tax period", "gstin": r"gstin",
-        "legal_name": r"legal name.*", "trade_name": r"trade name.*", "arn": r"arn", "arn_date": r"arn date",
-    }
-    head = dict.fromkeys(labels, "")
-    records, cols = [], {}
-    section = code = heading = ""
-
-    for row in raw_grid:
-        cells = [_clean_excel_str(v) for v in row]
-        first = cells[0] if cells else ""
-
-        if first.lower() == "description":
-            cols = {}
-            for name, pattern in _GSTR1_VALUE_HEADERS:
-                ci = next((i for i, c in enumerate(cells) if re.match(pattern, c, re.I)), None)
-                if ci is not None:
-                    cols[name] = ci
-            continue
-
-        if not cols:
-            # Header block: the value is the next cell that differs from its (merged) label
-            for key, pattern in labels.items():
-                ci = next((i for i, c in enumerate(cells) if re.fullmatch(pattern, c, re.I)), None)
-                if ci is not None and not head[key]:
-                    head[key] = next((c for c in cells[ci + 1:] if c and c != cells[ci]), "")
-            continue
-
-        if not first:
-            continue                                    # blank line / page footer
-        if first.lower().startswith("verification"):
-            break
-
-        if all(not c or c == first for c in cells):     # text-only line: section title or sub-heading
-            m = _GSTR1_SECTION_RE.match(first)
-            if m:
-                section, code, heading = first, m.group(1), ""
-            else:
-                heading = first
-            continue
-
-        rec = {src: None for src, _ in GSTR1_THEME_FIELDS.values()}
-        for name, ci in cols.items():
-            rec[name] = (cells[ci] or None) if name == "documenttype" else _num(row[ci])
-        if first.lower().startswith("total liability"):
-            section, code, heading = first, "TOTAL", ""
-        if first.startswith("- "):
-            rec["tablecodesub"] = first[2:].strip()
-        elif heading:
-            suffix = re.split(r"\s[-–—]\s", heading)
-            rec["tablecodesub"] = suffix[-1].strip() if len(suffix) > 1 else None
-        rec["tablecode"] = code
-        rec["section"] = section
-        rec["nature_of_supplies"] = f"{heading} - {first.lstrip('- ')}" if heading else first
-        records.append(rec)
-
-    arn_date = pd.to_datetime(head["arn_date"], dayfirst="/" in head["arn_date"], errors="coerce")
-    df = pd.DataFrame(records, columns=[src for src, _ in GSTR1_THEME_FIELDS.values()])
-    df["returnperiod"] = head["returnperiod"]
-    df["forprdfrom"], df["forprdto"] = gst_period_dates(head["returnperiod"], head["financial_year"])
-    df["taxpayeridentificationnumber"] = head["gstin"]
-    df["supplierlegalname"] = head["legal_name"]        # the filer of a GSTR-1 is the supplier
-    df["suppliertradename"] = head["trade_name"]
-    df["linkref"] = head["arn"]
-    df["linktype"] = "ARN" if head["arn"] else None
-    df["arn_date"] = head["arn_date"] if pd.isna(arn_date) else arn_date.strftime("%Y-%m-%d")
-    df.attrs["return_type"] = "GSTR1"
-    df.attrs["metadata"] = {
-        "legal_name": head["legal_name"], "company_name": head["legal_name"], "gstin": head["gstin"],
-        "financial_year": head["financial_year"], "fiscalyear": head["financial_year"],
-    }
-    return df
-
-
-def ensure_gstr1_theme(tenant_id, product_name, tenant_conn, tenant_cursor):
-    """Register the fixed GSTR-1 mapping, adding only the fields the tenant does not have yet."""
-    tenant_cursor.execute(
-        f"SELECT targetfieldname FROM theme_mapping WHERE {tenant_filter(tenant_id)}"
-        "productcode = %s AND processcode = %s AND themename = %s",
-        (product_name, "TAXSYS", GSTR1_THEME_NAME)
-    )
-    have = {str(r[0]).strip().lower() for r in tenant_cursor.fetchall()}
-    now = datetime.now()
-    rows = [{
-        "created_date": now.strftime("%Y-%m-%d"),
-        "productcode": product_name,
-        "processcode": "TAXSYS",
-        "themename": GSTR1_THEME_NAME,
-        "targetfielddatatype": dtype,
-        "lde": 0,
-        "targetfieldname": target,
-        "sourcefieldname": source,
-        "mandatory": None,
-        "sourcefieldfunction": None,
-        "DataFormat": "YYYY-MM-DD" if dtype == "DATE" else None,   # date fields must carry a format
-        "created_by": "SYSTEM",
-        "modified_by": "SYSTEM",
-        "created_time": now.strftime("%Y-%m-%d %H:%M:%S"),
-        "inprd_time": now.strftime("%Y-%m-%d %H:%M:%S"),
-    } for target, (source, dtype) in GSTR1_THEME_FIELDS.items() if target.lower() not in have]
-    if rows:
-        execute_data_operation_on_postgres(
-            tenant_id, pd.DataFrame(rows), "theme_mapping",
-            ["productcode", "processcode", "themename", "targetfieldname"], "insert",
-            conn=tenant_conn, cur=tenant_cursor
-        )
-    return GSTR1_THEME_NAME
-
-
 def ReadAllSheetsS3(key, bucket):
     """
     Reads S3 or local file and returns a dictionary: {sheet_name: DataFrame}.
@@ -3884,14 +3702,6 @@ def ReadAllSheetsS3(key, bucket):
                 if raw_grid is None:
                     raw_sheet = pd.read_excel(excel_obj, sheet_name=s_name, header=None)
                     raw_grid = raw_sheet.where(pd.notna(raw_sheet), None).values.tolist()
-
-                if is_gstr1_form(raw_grid):
-                    gstr1_df = parse_gstr1_form(raw_grid)
-                    if not gstr1_df.empty:
-                        clog(f"📌 GSTR-1 parser extracted {len(gstr1_df)} structured rows from '{s_name}'.", "INFO")
-                        sheets_dict[f"GSTR-1 {s_name}"] = gstr1_df
-                        continue
-                    clog(f"GSTR-1 form in '{s_name}' has no readable table rows; using the generic parser.", "WARNING")
 
                 sheet_df = _parse_excel_sheet_flexible(raw_grid, sheet_name=s_name)
                 if sheet_df.empty:
@@ -4572,9 +4382,7 @@ def updating_response_in_db(ProductName,TenantID,OrgID,DataKey,TransactionType,T
     res["company_name"] = meta_company_name
     res["financial_year"] = meta_fy
     res["fiscalyear"] = meta_fiscalyear
-    # A GSTR-1 is filed by the supplier: its GSTIN is not a customer's, and the form names no customer
-    is_gstr1 = isinstance(input_data, pd.DataFrame) and input_data.attrs.get("return_type") == "GSTR1"
-    res["customergstin"] = None if is_gstr1 else meta_gstin
+    res["customergstin"] = meta_gstin
     res["tradelegalname"] = meta_legal_name
     for req_lde in ['sno', 'tenant_id', 'processcode', 'themename']:
         if req_lde not in lde_domains:
@@ -5257,8 +5065,7 @@ def Job_Handler(
             sheet_proc_code = response1["ProcessCode"]
 
             # Route Financial Statements / Profit & Loss / Balance Sheet to unified 'FS' process code (table: active_fs)
-            is_gstr1 = sheet_df.attrs.get("return_type") == "GSTR1"
-            is_fs = not forced_proc and not is_gstr1 and (
+            is_fs = not forced_proc and (
                 sheet_proc_code in ["FS", "IS"]
                 or any(
                     kw in str(x).lower()
@@ -5401,9 +5208,6 @@ def Job_Handler(
                 elif is_gstr9:
                     clog(f"📌 Dedicated GSTR-9 theme 'TAXSYS_GSTR9' selected for '{sheet_name}'", "INFO")
                     theme_nm = "TAXSYS_GSTR9"
-                elif is_gstr1 and sheet_proc_code_norm == "TAXSYS":
-                    clog(f"📌 Dedicated GSTR-1 theme '{GSTR1_THEME_NAME}' selected for '{sheet_name}'", "INFO")
-                    theme_nm = ensure_gstr1_theme(effective_tenant_id, effective_product_name, tenant_conn, tenant_cursor)
                 elif existing_theme_for_sheet:
                     clog(f"Reusing existing theme '{existing_theme_for_sheet}' for '{sheet_name}'", "INFO")
                     theme_nm = existing_theme_for_sheet
